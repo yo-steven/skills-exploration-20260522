@@ -1,0 +1,104 @@
+name: Verify Signed Skills
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 9 * * *'
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install model_signing
+        run: pip install model-signing
+
+      - name: Determine trust anchor
+        id: trust
+        run: |
+          if [ -f .github/trust/nv-agent-root-cert.pem ]; then
+            echo "anchor=.github/trust/nv-agent-root-cert.pem" >> $GITHUB_OUTPUT
+          elif [ -n "${{ secrets.NV_AGENT_ROOT_CERT_PEM }}" ]; then
+            echo "secret_available=true" >> $GITHUB_OUTPUT
+          else
+            echo "skip=true" >> $GITHUB_OUTPUT
+            echo "::warning title=No Trust Anchor::No trust anchor configured. Set NV_AGENT_ROOT_CERT_PEM secret or commit .github/trust/nv-agent-root-cert.pem"
+          fi
+
+      - name: Verify signatures (file anchor)
+        if: steps.trust.outputs.skip != 'true' && steps.trust.outputs.secret_available != 'true'
+        run: |
+          anchor="${{ steps.trust.outputs.anchor }}"
+          passed=0
+          failed=0
+          failed_list=""
+          while IFS= read -r -d '' sigfile; do
+            dir="$(dirname "$sigfile")"
+            echo "Verifying $sigfile ..."
+            if model_signing verify certificate "$dir" --signature "$sigfile" --certificate_chain "$anchor" --ignore_unsigned_files 2>/dev/null; then
+              echo "  PASSED"
+              passed=$((passed + 1))
+            else
+              echo "  FAILED"
+              failed=$((failed + 1))
+              failed_list="$failed_list $sigfile"
+            fi
+          done < <(find skills -name '*.oms.sig' -print0)
+          echo "Passed: $passed, Failed: $failed"
+          echo "failed_list=$failed_list" >> $GITHUB_ENV
+          if [ "$failed" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Verify signatures (secret anchor)
+        if: steps.trust.outputs.skip != 'true' && steps.trust.outputs.secret_available == 'true'
+        env:
+          CERT: ${{ secrets.NV_AGENT_ROOT_CERT_PEM }}
+        run: |
+          anchor=$(mktemp)
+          echo "$CERT" > "$anchor"
+          passed=0
+          failed=0
+          failed_list=""
+          while IFS= read -r -d '' sigfile; do
+            dir="$(dirname "$sigfile")"
+            echo "Verifying $sigfile ..."
+            if model_signing verify certificate "$dir" --signature "$sigfile" --certificate_chain "$anchor" --ignore_unsigned_files 2>/dev/null; then
+              echo "  PASSED"
+              passed=$((passed + 1))
+            else
+              echo "  FAILED"
+              failed=$((failed + 1))
+              failed_list="$failed_list $sigfile"
+            fi
+          done < <(find skills -name '*.oms.sig' -print0)
+          echo "Passed: $passed, Failed: $failed"
+          echo "failed_list=$failed_list" >> $GITHUB_ENV
+          rm "$anchor"
+          if [ "$failed" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Summarize results
+        if: always()
+        run: |
+          echo "### Signature Verification Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Passed:** ${{ env.passed }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Failed:** ${{ env.failed }}" >> $GITHUB_STEP_SUMMARY
+          if [ -n "${{ env.failed_list }}" ]; then
+            echo "- **Failed files:**" >> $GITHUB_STEP_SUMMARY
+            for f in ${{ env.failed_list }}; do
+              echo "  - \`$f\`" >> $GITHUB_STEP_SUMMARY
+            done
+          fi
